@@ -75,8 +75,8 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
         run: |
-          cat <<EOF > release_notes.md
-          ## VeloxDoze ${TAG}
+          cat <<'EOF' > release_notes.md
+          ## VeloxDoze __TAG__
 
           **零妥协前台流畅度 + 深度息屏省电** 的高通 WALT / KernelSU 运行时模块，内置 **KernelSU Next 原生可视化 WebUI** 与 **五重自动救砖/完整回滚防线**。
 
@@ -87,9 +87,10 @@ jobs:
           - **多机型拓扑与场景防误杀**：自动识别 `policy0` 小核拓扑；热点/投屏期间自动豁免组播过滤，高精度 GPS 导航与音频播放自动豁免冻结。
 
           ### 刷入与免重启使用
-          1. 下载下方 \`${ZIP_NAME}\` 并在 KernelSU / KernelSU Next 中刷入。
+          1. 下载下方 `__ZIP_NAME__` 并在 KernelSU / KernelSU Next 中刷入。
           2. 临时 Root 用户无需重启，刷入后直接点击模块卡片的 **Action** 或 **打开 WebUI** 一键启动。
           EOF
+          sed -i "s|__TAG__|${TAG}|g; s|__ZIP_NAME__|${ZIP_NAME}|g" release_notes.md
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "dist/${ZIP_NAME}" "dist/${ZIP_NAME}.sha256" --clobber
