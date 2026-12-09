@@ -1,0 +1,95 @@
+name: Release VeloxDoze
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="$(grep '^version=' module.prop | cut -d= -f2)"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=VeloxDoze-${TAG}.zip" >> "$GITHUB_OUTPUT"
+
+      - name: Package KernelSU/Magisk module zip
+        run: |
+          mkdir -p dist
+          python3 - <<'PY'
+          import os, zipfile
+
+          zip_name = os.environ["ZIP_NAME"]
+          out_zip = os.path.join("dist", zip_name)
+          include_files = [
+              "module.prop",
+              "customize.sh",
+              "service.sh",
+              "action.sh",
+              "start.sh",
+              "stop.sh",
+              "status.sh",
+              "uninstall.sh",
+              "README.md",
+              "bin/watchdog.sh",
+              "bin/power_daemon.sh",
+              "bin/ui_api.sh",
+              "config/settings.conf",
+              "config/whitelist.conf",
+              "webroot/index.html",
+              "webroot/style.css",
+              "webroot/app.js",
+          ]
+          with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+              for rel in include_files:
+                  info = zipfile.ZipInfo(rel)
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  mode = 0o755 if rel.endswith(".sh") else 0o644
+                  info.external_attr = (0o100000 | mode) << 16
+                  with open(rel, "rb") as fp:
+                      data = fp.read().replace(b"\r\n", b"\n")
+                      zf.writestr(info, data)
+          print(f"Built {out_zip} ({os.path.getsize(out_zip)} bytes)")
+          PY
+          sha256sum "dist/${ZIP_NAME}" > "dist/${ZIP_NAME}.sha256"
+        env:
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: VeloxDoze ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## VeloxDoze ${{ steps.meta.outputs.tag }}
+
+            **零妥协前台流畅度 + 深度息屏省电** 的高通 WALT / KernelSU 运行时模块，内置 **KernelSU Next 原生可视化 WebUI** 与 **五重自动救砖/完整回滚防线**。
+
+            ### 核心亮点
+            - **前台零限制 & Scene 兼容**：不触碰大核最高频与 `top-app` 调度组，仅约束 `background` / `system-background` 的 `uclamp.max` 与 `cpuset`。
+            - **抑制 `kswapd0` 空转**：优化 `vm.swappiness`、`watermark_scale_factor` 与 `vfs_cache_pressure`，内置 ZRAM 已用 >100MB 禁重置防线。
+            - **息屏深度休眠状态机**：20 秒防误触延迟后自动开启深度 Doze、Wi-Fi 省电、`VELOX_DOZE_MCAST` 组播噪声过滤与非白名单 Cgroup v2 冻结，亮屏瞬间自愈解冻。
+            - **KernelSU Next 原生 WebUI**：纯黑 AMOLED + 液态玻璃底栏，实时监控指标与唤醒源、双层钳位安全滑块调参、可视化白名单与一键回滚。
+            - **五重自动救砖**：Bootloop Guard (`boot_count >= 2` 自动禁用)、Safe Mode / 音量下键熔断、基线快照回滚、亮屏 Deadman Switch 自愈、无 `set -e` 与 512KB 日志轮转。
+
+            ### 刷入与免重启使用
+            1. 下载下方 `VeloxDoze-${{ steps.meta.outputs.tag }}.zip` 并在 KernelSU / KernelSU Next 中刷入。
+            2. 临时 Root 用户无需重启，刷入后直接点击模块卡片的 **Action** 或 **打开 WebUI** 一键启动。
+          files: |
+            dist/${{ steps.meta.outputs.zip_name }}
+            dist/${{ steps.meta.outputs.zip_name }}.sha256
