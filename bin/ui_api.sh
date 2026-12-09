@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # ==============================================================================
-# VeloxDoze WebUI Safe Backend API (JSON & Double-Clamped Config Manager)
+# VeloxDoze WebUI Safe Backend API v1.1.0 (Instant Hot-Apply & Session Delta)
 # ==============================================================================
 MODDIR="${VELOX_MODDIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 export VELOX_MODDIR="$MODDIR"
@@ -11,6 +11,7 @@ PID_FILE="$MODDIR/state/daemon.pid"
 BOOT_COUNT_FILE="$MODDIR/state/boot_count"
 SNAPSHOT_FILE="$MODDIR/state/snapshot.env"
 FROZEN_LIST="$MODDIR/state/frozen_uids.list"
+LAST_SESSION_FILE="$MODDIR/state/last_session.env"
 LOG_FILE="$MODDIR/logs/velox_doze.log"
 CRASH_LOG="$MODDIR/logs/bootloop_guard.log"
 
@@ -28,6 +29,10 @@ clamp_bool() {
     0) printf '0' ;;
     *) printf '1' ;;
   esac
+}
+
+safe_write_fast() {
+  [ -w "$1" ] && printf '%s' "$2" > "$1" 2>/dev/null
 }
 
 json_escape() {
@@ -100,10 +105,16 @@ ENABLE_WIFI_PS=$ENABLE_WIFI_PS
 EOF
 }
 
-notify_daemon_reload() {
+apply_live_if_running() {
   if [ -f "$PID_FILE" ]; then
     pid=$(cat "$PID_FILE" 2>/dev/null)
     if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
+      # Instant 0.2s hot-apply for screen-on interactive parameters
+      safe_write_fast /proc/sys/vm/swappiness "$SWAPPINESS"
+      safe_write_fast /proc/sys/vm/watermark_scale_factor "$WATERMARK_SCALE_FACTOR"
+      safe_write_fast /proc/sys/vm/vfs_cache_pressure "$VFS_CACHE_PRESSURE"
+      safe_write_fast /dev/cpuctl/background/cpu.uclamp.max "$BG_UCLAMP_ON"
+      safe_write_fast /dev/cpuctl/system-background/cpu.uclamp.max "$SBG_UCLAMP_ON"
       kill -USR1 "$pid" 2>/dev/null
       return 0
     fi
@@ -113,6 +124,9 @@ notify_daemon_reload() {
 
 cmd_status_json() {
   read_settings
+
+  mod_ver=$(awk -F= '/^version=/{print $2; exit}' "$MODDIR/module.prop" 2>/dev/null | tr -d '\r\n')
+  [ -n "$mod_ver" ] || mod_ver="v1.1.0"
 
   daemon_running="false"
   daemon_pid=0
@@ -182,6 +196,22 @@ cmd_status_json() {
     esac
   done
 
+  # Read last screen-off session delta report if present
+  has_session="false"
+  LAST_END_TIME=""
+  LAST_DURATION_SEC=0
+  LAST_BAT_DROP=0
+  LAST_KSWAPD_DELTA=0
+  LAST_IPA_DELTA=0
+  LAST_RX_DELTA=0
+  LAST_ALARM_DELTA=0
+  LAST_MCAST_DROPPED=0
+  if [ -r "$LAST_SESSION_FILE" ]; then
+    # shellcheck disable=SC1090
+    . "$LAST_SESSION_FILE"
+    has_session="true"
+  fi
+
   logs_raw=""
   [ -f "$LOG_FILE" ] && logs_raw=$(tail -n 30 "$LOG_FILE" 2>/dev/null)
   logs_json=$(json_escape "$logs_raw")
@@ -191,6 +221,7 @@ cmd_status_json() {
   crash_json=$(json_escape "$crash_raw")
 
   printf '{'
+  printf '"version":"%s",' "$(json_escape "$mod_ver")"
   printf '"daemon":{"running":%s,"pid":%s,"disabled":%s,"bootCount":%s,"snapshot":%s},' \
     "$daemon_running" "$daemon_pid" "$disabled" "$boot_count" "$snapshot"
   printf '"live":{'
@@ -204,6 +235,9 @@ cmd_status_json() {
   printf '"wakeups":{"ipa":%s,"qcomRx":%s,"alarm":%s,"reclaim":%s}' \
     "${ipa_ec:-0}" "${qcom_rx_ec:-0}" "${alarm_ec:-0}" "${reclaim_ec:-0}"
   printf '},'
+  printf '"lastSession":{"available":%s,"endTime":"%s","durationSec":%s,"batDrop":%s,"kswapdDelta":%s,"ipaDelta":%s,"rxDelta":%s,"alarmDelta":%s,"mcastDropped":%s},' \
+    "$has_session" "$(json_escape "$LAST_END_TIME")" "${LAST_DURATION_SEC:-0}" "${LAST_BAT_DROP:-0}" \
+    "${LAST_KSWAPD_DELTA:-0}" "${LAST_IPA_DELTA:-0}" "${LAST_RX_DELTA:-0}" "${LAST_ALARM_DELTA:-0}" "${LAST_MCAST_DROPPED:-0}"
   printf '"config":{'
   printf '"SWAPPINESS":%s,"WATERMARK_SCALE_FACTOR":%s,"VFS_CACHE_PRESSURE":%s,' \
     "$SWAPPINESS" "$WATERMARK_SCALE_FACTOR" "$VFS_CACHE_PRESSURE"
@@ -239,7 +273,7 @@ cmd_save_config() {
   done
   write_settings_file
   reloaded="false"
-  notify_daemon_reload && reloaded="true"
+  apply_live_if_running && reloaded="true"
   printf '{"ok":true,"reloaded":%s}\n' "$reloaded"
 }
 
@@ -258,7 +292,7 @@ cmd_reset_defaults() {
   ENABLE_WIFI_PS=1
   write_settings_file
   reloaded="false"
-  notify_daemon_reload && reloaded="true"
+  apply_live_if_running && reloaded="true"
   printf '{"ok":true,"reloaded":%s}\n' "$reloaded"
 }
 

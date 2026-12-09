@@ -3,7 +3,7 @@
 SKIPUNZIP=0
 
 ui_print "****************************************"
-ui_print "  VeloxDoze (velox_doze) v1.0.0"
+ui_print "  VeloxDoze (velox_doze) v1.1.0"
 ui_print "  Qualcomm WALT Power & Fluidity Engine"
 ui_print "****************************************"
 

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # ==============================================================================
-# VeloxDoze Power & Fluidity State Machine Daemon
+# VeloxDoze Power & Fluidity State Machine Daemon (v1.1.0)
 # ==============================================================================
 # NOTE: Intentionally NO `set -e` so transient errors never leave broken state.
 
@@ -12,6 +12,8 @@ export VELOX_MODDIR="$MODDIR"
 . "$MODDIR/bin/watchdog.sh"
 
 SETTINGS_FILE="$MODDIR/config/settings.conf"
+SESSION_START_FILE="$STATE_DIR/session_start.env"
+LAST_SESSION_FILE="$STATE_DIR/last_session.env"
 
 # Safe defaults (overridden & double-clamped by load_safe_settings)
 SWAPPINESS=60
@@ -66,6 +68,31 @@ SCREEN_OFF_SINCE=0
 DOZE_ENGAGED=0
 STOP_REQUESTED=0
 RELOAD_REQUESTED=0
+BG_CPUSET_CORES="0-3"
+
+# ------------------------------------------------------------------------------
+# Dynamic Little-Core Topology Detection (Supports 2+6, 1+3+4, 4+4, etc.)
+# ------------------------------------------------------------------------------
+detect_bg_cpuset() {
+  rel=$(safe_read /sys/devices/system/cpu/cpufreq/policy0/related_cpus)
+  if [ -n "$rel" ]; then
+    # Take up to first 4 cores of policy0 so 2+6 topologies keep bg on 0-3
+    first=$(printf '%s' "$rel" | awk '{print $1}')
+    cnt=$(printf '%s' "$rel" | awk '{print NF}')
+    if [ "$cnt" -gt 4 ]; then
+      last=$(printf '%s' "$rel" | awk '{print $4}')
+    else
+      last=$(printf '%s' "$rel" | awk '{print $NF}')
+    fi
+    case "$first" in ''|*[!0-9]*) first=0 ;; esac
+    case "$last" in ''|*[!0-9]*) last=3 ;; esac
+    if [ "$first" -le "$last" ]; then
+      BG_CPUSET_CORES="${first}-${last}"
+      return 0
+    fi
+  fi
+  BG_CPUSET_CORES="0-3"
+}
 
 # ------------------------------------------------------------------------------
 # Safe Integer Clamping (Double-layer Anti-Brick Guard)
@@ -88,7 +115,6 @@ clamp_bool() {
 
 load_safe_settings() {
   if [ -r "$SETTINGS_FILE" ]; then
-    # Parse only known KEY=VALUE pairs safely (never execute arbitrary shell code)
     while IFS='=' read -r k v; do
       case "$k" in
         SWAPPINESS) SWAPPINESS="$v" ;;
@@ -107,7 +133,6 @@ load_safe_settings() {
     done < "$SETTINGS_FILE"
   fi
 
-  # Enforce hard anti-brick bounds
   SWAPPINESS=$(clamp_int "$SWAPPINESS" 20 90 60)
   WATERMARK_SCALE_FACTOR=$(clamp_int "$WATERMARK_SCALE_FACTOR" 10 50 20)
   VFS_CACHE_PRESSURE=$(clamp_int "$VFS_CACHE_PRESSURE" 50 120 80)
@@ -142,29 +167,122 @@ trap handle_signal TERM INT HUP
 trap handle_reload USR1
 
 # ------------------------------------------------------------------------------
+# Telemetry Helpers for Screen-OFF Session Delta Report
+# ------------------------------------------------------------------------------
+read_wakeup_ec() {
+  target_name="$1"
+  for w in /sys/class/wakeup/wakeup*; do
+    [ -d "$w" ] || continue
+    n=$(cat "$w/name" 2>/dev/null)
+    if [ "$n" = "$target_name" ]; then
+      ec=$(cat "$w/event_count" 2>/dev/null | tr -dc '0-9')
+      printf '%s' "${ec:-0}"
+      return 0
+    fi
+  done
+  printf '0'
+}
+
+read_kswapd_ticks() {
+  kpid=$(ps -A 2>/dev/null | awk '/\[kswapd0\]/{print $2; exit}')
+  if [ -n "$kpid" ]; then
+    tk=$(awk '{print ($14+$15)}' "/proc/$kpid/stat" 2>/dev/null | tr -dc '0-9')
+    printf '%s' "${tk:-0}"
+  else
+    printf '0'
+  fi
+}
+
+read_battery_level() {
+  lvl=$(dumpsys battery 2>/dev/null | awk '/level:/ {print $2; exit}' | tr -dc '0-9')
+  printf '%s' "${lvl:-0}"
+}
+
+read_mcast_dropped() {
+  p4=$(iptables -L "$CHAIN_NAME" -vxn 2>/dev/null | awk 'NR>2 {s+=$1} END {print s+0}')
+  p6=$(ip6tables -L "$CHAIN_NAME" -vxn 2>/dev/null | awk 'NR>2 {s+=$1} END {print s+0}')
+  printf '%s' $(( ${p4:-0} + ${p6:-0} ))
+}
+
+record_session_start() {
+  ts_now=$(date +%s 2>/dev/null)
+  bat_now=$(read_battery_level)
+  ks_now=$(read_kswapd_ticks)
+  ipa_now=$(read_wakeup_ec "IPA_WS")
+  rx_now=$(read_wakeup_ec "qcom_rx_wakelock")
+  alm_now=$(read_wakeup_ec "alarmtimer.2.auto")
+  cat <<EOF > "$SESSION_START_FILE"
+S_TS=${ts_now:-0}
+S_BAT=${bat_now:-0}
+S_KSWAPD=${ks_now:-0}
+S_IPA=${ipa_now:-0}
+S_RX=${rx_now:-0}
+S_ALARM=${alm_now:-0}
+EOF
+}
+
+finalize_session_report() {
+  [ -f "$SESSION_START_FILE" ] || return 0
+  # shellcheck disable=SC1090
+  . "$SESSION_START_FILE"
+  rm -f "$SESSION_START_FILE" 2>/dev/null
+
+  ts_end=$(date +%s 2>/dev/null)
+  dur=$(( ${ts_end:-0} - ${S_TS:-0} ))
+  [ "$dur" -lt 10 ] && return 0
+
+  bat_end=$(read_battery_level)
+  ks_end=$(read_kswapd_ticks)
+  ipa_end=$(read_wakeup_ec "IPA_WS")
+  rx_end=$(read_wakeup_ec "qcom_rx_wakelock")
+  alm_end=$(read_wakeup_ec "alarmtimer.2.auto")
+  mcast_drop=$(read_mcast_dropped)
+
+  d_bat=$(( ${S_BAT:-0} - ${bat_end:-0} ))
+  [ "$d_bat" -lt 0 ] && d_bat=0
+  d_ks=$(( ${ks_end:-0} - ${S_KSWAPD:-0} ))
+  [ "$d_ks" -lt 0 ] && d_ks=0
+  d_ipa=$(( ${ipa_end:-0} - ${S_IPA:-0} ))
+  [ "$d_ipa" -lt 0 ] && d_ipa=0
+  d_rx=$(( ${rx_end:-0} - ${S_RX:-0} ))
+  [ "$d_rx" -lt 0 ] && d_rx=0
+  d_alm=$(( ${alm_end:-0} - ${S_ALARM:-0} ))
+  [ "$d_alm" -lt 0 ] && d_alm=0
+
+  end_str=$(date '+%H:%M:%S' 2>/dev/null)
+  cat <<EOF > "$LAST_SESSION_FILE"
+LAST_END_TIME='${end_str}'
+LAST_DURATION_SEC=${dur}
+LAST_BAT_DROP=${d_bat}
+LAST_KSWAPD_DELTA=${d_ks}
+LAST_IPA_DELTA=${d_ipa}
+LAST_RX_DELTA=${d_rx}
+LAST_ALARM_DELTA=${d_alm}
+LAST_MCAST_DROPPED=${mcast_drop:-0}
+EOF
+  log_msg "INFO" "Screen-OFF report: dur=${dur}s bat=-${d_bat}% kswapd=+${d_ks} ipa=+${d_ipa} rx=+${d_rx} mcast_drop=${mcast_drop:-0}"
+}
+
+# ------------------------------------------------------------------------------
 # Static / Baseline Safe Tuning (Scene-Compatible, Zero Foreground Penalty)
 # ------------------------------------------------------------------------------
 apply_vm_and_zram_tuning() {
   load_safe_settings
+  detect_bg_cpuset
 
-  # 1. VM tuning to stop kswapd0 CPU thrashing while keeping UI caches warm
   safe_write /proc/sys/vm/swappiness "$SWAPPINESS"
   safe_write /proc/sys/vm/watermark_scale_factor "$WATERMARK_SCALE_FACTOR"
   safe_write /proc/sys/vm/page-cluster 0
   safe_write /proc/sys/vm/vfs_cache_pressure "$VFS_CACHE_PRESSURE"
 
-  # 2. Safe ZRAM check: NEVER reset zram if swap is actively used
   if [ -r /proc/swaps ]; then
     zram_used_kb=$(awk '/zram0/ {print $4; exit}' /proc/swaps 2>/dev/null)
-    case "$zram_used_kb" in
-      ''|*[!0-9]*) zram_used_kb=0 ;;
-    esac
+    case "$zram_used_kb" in ''|*[!0-9]*) zram_used_kb=0 ;; esac
     if [ "$zram_used_kb" -gt 102400 ]; then
       log_msg "INFO" "ZRAM safe-guard: zram0 has ${zram_used_kb}KB in use (>100MB); skipping ZRAM reset."
     fi
   fi
 
-  # 3. Background cgroup throttling ONLY (never touches top-app max freq or Scene's WALT knobs)
   if [ "$DOZE_ENGAGED" -eq 1 ]; then
     safe_write /dev/cpuctl/background/cpu.uclamp.max "$BG_UCLAMP_OFF"
     safe_write /dev/cpuctl/system-background/cpu.uclamp.max "$SBG_UCLAMP_OFF"
@@ -174,10 +292,9 @@ apply_vm_and_zram_tuning() {
   fi
   safe_write /dev/cpuctl/background/cpu.shares 512
   safe_write /dev/cpuctl/system-background/cpu.shares 768
-  safe_write /dev/cpuset/background/cpus 0-3
-  safe_write /dev/cpuset/system-background/cpus 0-3
+  safe_write /dev/cpuset/background/cpus "$BG_CPUSET_CORES"
+  safe_write /dev/cpuset/system-background/cpus "$BG_CPUSET_CORES"
 
-  # 4. Tune DeviceIdle constants for faster Light/Deep Doze transitions
   if [ "$ENABLE_DEEP_DOZE" = "1" ]; then
     settings put global device_idle_constants \
       "light_after_inactive_to=30000,light_pre_idle_to=30000,light_idle_to=300000,inactive_to=60000,sensing_to=0,locating_to=0,location_accuracy=20.0,motion_inactive_to=30000,idle_after_inactive_to=60000" \
@@ -186,11 +303,11 @@ apply_vm_and_zram_tuning() {
     settings delete global device_idle_constants >/dev/null 2>&1
   fi
 
-  log_msg "INFO" "Applied safe config: swap=$SWAPPINESS wm=$WATERMARK_SCALE_FACTOR vfs=$VFS_CACHE_PRESSURE bg_on=$BG_UCLAMP_ON/$SBG_UCLAMP_ON delay=${SCREEN_OFF_DELAY}s"
+  log_msg "INFO" "Applied safe config: swap=$SWAPPINESS wm=$WATERMARK_SCALE_FACTOR vfs=$VFS_CACHE_PRESSURE bg_on=$BG_UCLAMP_ON/$SBG_UCLAMP_ON cpus=$BG_CPUSET_CORES delay=${SCREEN_OFF_DELAY}s"
 }
 
 # ------------------------------------------------------------------------------
-# Screen State Detection (Zero-Wakeup Fast Check)
+# Screen State & Hotspot/Casting Detection
 # ------------------------------------------------------------------------------
 is_screen_on() {
   pw=$(dumpsys power 2>/dev/null | grep -m1 "mWakefulness=")
@@ -200,8 +317,20 @@ is_screen_on() {
   esac
 }
 
+is_hotspot_or_casting_active() {
+  # 1. Check active SoftAP / Wi-Fi hotspot interfaces
+  if ip -o link show up 2>/dev/null | grep -qE ' (ap[0-9]|wlan1|softap|swlan)'; then
+    return 0
+  fi
+  # 2. Check active Wi-Fi Display / Virtual Screen Casting
+  if dumpsys display 2>/dev/null | grep -qE 'type WIFI|type VIRTUAL.*STATE_ON'; then
+    return 0
+  fi
+  return 1
+}
+
 # ------------------------------------------------------------------------------
-# Whitelist & Active Foreground UID Builder
+# Whitelist & Active Foreground/Audio/GPS UID Builder
 # ------------------------------------------------------------------------------
 build_exempt_uids() {
   exempt_pkgs="$PROTECTED_PKGS"
@@ -221,8 +350,13 @@ build_exempt_uids() {
     done
   fi
 
+  # Protect any UID actively playing audio
   audio_uids=$(dumpsys audio 2>/dev/null | sed -n 's/.*u\/\([0-9][0-9]*\).*/\1/p' | sort -u)
   [ -n "$audio_uids" ] && exempt_uids="$exempt_uids $audio_uids"
+
+  # Protect any UID holding an active HIGH_ACCURACY GPS navigation request
+  gps_uids=$(dumpsys location 2>/dev/null | grep "HIGH_ACCURACY" | sed -n 's/.*WorkSource{\([0-9][0-9]*\).*/\1/p' | sort -u)
+  [ -n "$gps_uids" ] && exempt_uids="$exempt_uids $gps_uids"
 
   printf '%s' "$exempt_uids"
 }
@@ -240,6 +374,11 @@ uid_in_list() {
 # Screen-OFF Power Saving Actions (Triggered after SCREEN_OFF_DELAY)
 # ------------------------------------------------------------------------------
 enable_multicast_filter() {
+  if is_hotspot_or_casting_active; then
+    log_msg "INFO" "Hotspot or screen-casting detected -> exempting multicast filter."
+    return 0
+  fi
+
   if command -v iptables >/dev/null 2>&1; then
     iptables -N "$CHAIN_NAME" 2>/dev/null
     iptables -F "$CHAIN_NAME" 2>/dev/null
@@ -270,9 +409,7 @@ freeze_non_whitelisted_apps() {
   for udir in /sys/fs/cgroup/apps/uid_*; do
     [ -d "$udir" ] || continue
     uid="${udir##*/uid_}"
-    case "$uid" in
-      ''|*[!0-9]*) continue ;;
-    esac
+    case "$uid" in ''|*[!0-9]*) continue ;; esac
     [ "$uid" -lt 10000 ] && continue
 
     if uid_in_list "$uid" "$exempt_uids"; then
@@ -338,6 +475,9 @@ enter_deep_doze_mode() {
 deadman_heal_screen_on() {
   load_safe_settings
 
+  # Capture screen-off session delta BEFORE clearing multicast chain
+  finalize_session_report
+
   unfreeze_all_tracked
   unfreeze_whitelist_safety
   clear_multicast_rules
@@ -369,7 +509,7 @@ main() {
   fi
   printf '%s\n' "$$" > "$PID_FILE" 2>/dev/null
 
-  log_msg "INFO" "VeloxDoze daemon started (PID=$$, MODDIR=$MODDIR)."
+  log_msg "INFO" "VeloxDoze v1.1.0 daemon started (PID=$$, MODDIR=$MODDIR)."
 
   take_snapshot
   apply_vm_and_zram_tuning
@@ -399,6 +539,7 @@ main() {
         STATE_CURRENT="OFF"
         SCREEN_OFF_SINCE="$now"
         DOZE_ENGAGED=0
+        record_session_start
         log_msg "INFO" "Screen turned OFF; waiting ${SCREEN_OFF_DELAY}s debounce before Doze."
       fi
 

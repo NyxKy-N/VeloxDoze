@@ -69,27 +69,35 @@ jobs:
         env:
           ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: VeloxDoze ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
-          body: |
-            ## VeloxDoze ${{ steps.meta.outputs.tag }}
+      - name: Publish GitHub Release via gh CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+        run: |
+          cat <<EOF > release_notes.md
+          ## VeloxDoze ${TAG}
 
-            **零妥协前台流畅度 + 深度息屏省电** 的高通 WALT / KernelSU 运行时模块，内置 **KernelSU Next 原生可视化 WebUI** 与 **五重自动救砖/完整回滚防线**。
+          **零妥协前台流畅度 + 深度息屏省电** 的高通 WALT / KernelSU 运行时模块，内置 **KernelSU Next 原生可视化 WebUI** 与 **五重自动救砖/完整回滚防线**。
 
-            ### 核心亮点
-            - **前台零限制 & Scene 兼容**：不触碰大核最高频与 `top-app` 调度组，仅约束 `background` / `system-background` 的 `uclamp.max` 与 `cpuset`。
-            - **抑制 `kswapd0` 空转**：优化 `vm.swappiness`、`watermark_scale_factor` 与 `vfs_cache_pressure`，内置 ZRAM 已用 >100MB 禁重置防线。
-            - **息屏深度休眠状态机**：20 秒防误触延迟后自动开启深度 Doze、Wi-Fi 省电、`VELOX_DOZE_MCAST` 组播噪声过滤与非白名单 Cgroup v2 冻结，亮屏瞬间自愈解冻。
-            - **KernelSU Next 原生 WebUI**：纯黑 AMOLED + 液态玻璃底栏，实时监控指标与唤醒源、双层钳位安全滑块调参、可视化白名单与一键回滚。
-            - **五重自动救砖**：Bootloop Guard (`boot_count >= 2` 自动禁用)、Safe Mode / 音量下键熔断、基线快照回滚、亮屏 Deadman Switch 自愈、无 `set -e` 与 512KB 日志轮转。
+          ### v1.1.0 核心升级
+          - **白名单小白友好化**：原生接入应用图标（`ksu://icon/`）与中文应用名，内置「全部 / 已加白 / 建议保留」筛选与中文模糊搜索，已加白应用置顶一键开关。
+          - **息屏省电战报**：仪表盘自动统计上一次息屏时长、耗电率（%/h）、组播拦截包数、`kswapd0` 与唤醒源增量。
+          - **调参 0.2s 即时热生效**：WebUI 保存或重置参数后同步写入内核并通知守护进程，无需等待轮询周期。
+          - **多机型拓扑与场景防误杀**：自动识别 `policy0` 小核拓扑；热点/投屏期间自动豁免组播过滤，高精度 GPS 导航与音频播放自动豁免冻结。
 
-            ### 刷入与免重启使用
-            1. 下载下方 `VeloxDoze-${{ steps.meta.outputs.tag }}.zip` 并在 KernelSU / KernelSU Next 中刷入。
-            2. 临时 Root 用户无需重启，刷入后直接点击模块卡片的 **Action** 或 **打开 WebUI** 一键启动。
-          files: |
-            dist/${{ steps.meta.outputs.zip_name }}
-            dist/${{ steps.meta.outputs.zip_name }}.sha256
+          ### 刷入与免重启使用
+          1. 下载下方 \`${ZIP_NAME}\` 并在 KernelSU / KernelSU Next 中刷入。
+          2. 临时 Root 用户无需重启，刷入后直接点击模块卡片的 **Action** 或 **打开 WebUI** 一键启动。
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${ZIP_NAME}" "dist/${ZIP_NAME}.sha256" --clobber
+            gh release edit "${TAG}" --title "VeloxDoze ${TAG}" --notes-file release_notes.md
+          else
+            gh release create "${TAG}" \
+              "dist/${ZIP_NAME}" \
+              "dist/${ZIP_NAME}.sha256" \
+              --title "VeloxDoze ${TAG}" \
+              --notes-file release_notes.md
+          fi

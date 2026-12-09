@@ -13,7 +13,7 @@
       <div>
         <div class="brand-row">
           <h1 class="brand-title">VeloxDoze</h1>
-          <span class="version-pill">v1.0.0</span>
+          <span class="version-pill" id="versionPill">v1.1.0</span>
         </div>
         <p class="brand-sub">Qualcomm WALT · 零妥协流畅省电引擎</p>
       </div>
@@ -47,6 +47,39 @@
           <div class="hero-actions">
             <button id="btnToggleDaemon" class="btn btn-primary">启动引擎</button>
             <button id="btnQuickRollback" class="btn btn-danger-ghost">一键回滚</button>
+          </div>
+        </div>
+
+        <!-- Last Screen-OFF Power Report -->
+        <h2 class="section-label">上一次息屏省电战报</h2>
+        <div class="card session-card" id="sessionCard">
+          <div id="sessionEmpty" class="session-empty">
+            锁屏超过防误触延迟并再次亮屏后，将自动生成息屏掉电、组播拦截与唤醒增量报告。
+          </div>
+          <div id="sessionBody" class="hidden">
+            <div class="row-between" style="margin-bottom: 10px;">
+              <strong style="font-size: 13.5px;">最近一次息屏统计</strong>
+              <span class="meta-chip" id="sEndTime">--:--</span>
+            </div>
+            <div class="session-grid">
+              <div class="session-stat">
+                <div class="metric-label">息屏时长</div>
+                <div class="session-val" id="sDuration">--</div>
+              </div>
+              <div class="session-stat">
+                <div class="metric-label">息屏耗电</div>
+                <div class="session-val accent-green" id="sBatDrop">--</div>
+              </div>
+              <div class="session-stat">
+                <div class="metric-label">组播拦截</div>
+                <div class="session-val" id="sMcast">--</div>
+              </div>
+              <div class="session-stat">
+                <div class="metric-label">kswapd0 增量</div>
+                <div class="session-val" id="sKswapd">--</div>
+              </div>
+            </div>
+            <div class="metric-sub" id="sWakeDelta" style="margin-top: 8px;">IPA +0 · Rx +0 · Alarm +0</div>
           </div>
         </div>
 
@@ -85,7 +118,7 @@
           <div class="metric-sub">已用超 100MB 自动锁定禁止重置，防止系统崩溃</div>
         </div>
 
-        <h2 class="section-label">高频唤醒源与 kswapd0 监测</h2>
+        <h2 class="section-label">高频唤醒源累计计数</h2>
         <div class="card wake-card">
           <div class="wake-row"><span>kswapd0 累计 CPU Ticks</span><span class="mono-val" id="wKswapd">--</span></div>
           <div class="wake-row"><span>IPA_WS (基带唤醒)</span><span class="mono-val" id="wIpa">--</span></div>
@@ -101,7 +134,7 @@
           <span class="shield-icon">🛡️</span>
           <div>
             <strong>防变砖双层钳位保护已激活</strong>
-            <p>所有滑块均限制在实机验证的安全区间内，后端写入前还会二次校验；大核频率与 top-app 永久只读。</p>
+            <p>所有滑块均限制在实机验证的安全区间内，保存后 0.2 秒即时热生效；大核频率与 top-app 永久只读。</p>
           </div>
         </div>
 
@@ -190,7 +223,7 @@
           <div class="switch-row">
             <div>
               <div class="switch-title">Cgroup v2 后台冻结</div>
-              <div class="hint">息屏冻结非白名单用户应用，亮屏零延迟解冻</div>
+              <div class="hint">息屏冻结非白名单用户应用（自动豁免音频/GPS 导航）</div>
             </div>
             <label class="switch"><input type="checkbox" id="cfg_ENABLE_FREEZER" checked /><span class="track"></span></label>
           </div>
@@ -198,7 +231,7 @@
           <div class="switch-row">
             <div>
               <div class="switch-title">Wi-Fi 局域网组播唤醒过滤</div>
-              <div class="hint">息屏丢弃 mDNS/SSDP/NetBIOS/IGMP 噪声，不影响单播推送</div>
+              <div class="hint">息屏丢弃 mDNS/SSDP/IGMP 噪声（热点或投屏时自动豁免）</div>
             </div>
             <label class="switch"><input type="checkbox" id="cfg_ENABLE_MCAST_FILTER" checked /><span class="track"></span></label>
           </div>
@@ -221,37 +254,49 @@
         </div>
 
         <div class="action-bar">
-          <button id="btnSaveConfig" class="btn btn-primary">保存并热生效</button>
+          <button id="btnSaveConfig" class="btn btn-primary">保存并即时生效</button>
           <button id="btnResetDefaults" class="btn btn-secondary">恢复默认</button>
         </div>
       </section>
 
-      <!-- TAB 3: WHITELIST -->
+      <!-- TAB 3: WHITELIST (ICON + APP NAME FRIENDLY) -->
       <section id="tab-whitelist" class="tab-panel">
         <div class="card form-card">
           <div class="row-between">
             <div>
-              <strong>添加白名单应用</strong>
-              <div class="hint">列入白名单的应用息屏时绝不被冻结</div>
+              <strong>应用白名单管理</strong>
+              <div class="hint">开启开关即可保留该应用后台推送，息屏绝不冻结</div>
             </div>
-            <button id="btnLoadApps" class="btn btn-small btn-secondary">扫描已装应用</button>
+            <span class="meta-chip">已加白 <span id="wlCount">0</span></span>
           </div>
-          <div class="input-row">
-            <input type="text" id="wlInput" placeholder="输入包名，如 com.tencent.mm" autocomplete="off" />
-            <button id="btnAddWl" class="btn btn-primary btn-small">添加</button>
+
+          <div class="search-wrap">
+            <input type="text" id="appSearch" placeholder="搜索应用名称或包名（如 微信、外卖、高德）..." autocomplete="off" />
           </div>
-          <div id="appPickerWrap" class="app-picker hidden">
-            <input type="text" id="appSearch" placeholder="搜索已安装的第三方应用包名..." autocomplete="off" />
-            <div id="appPickerList" class="picker-list"></div>
+
+          <div class="filter-row">
+            <button class="filter-pill active" data-filter="all">全部应用</button>
+            <button class="filter-pill" data-filter="whitelisted">已加白名单</button>
+            <button class="filter-pill" data-filter="recommended">建议保留</button>
           </div>
         </div>
 
-        <h2 class="section-label">当前用户白名单 (<span id="wlCount">0</span>)</h2>
-        <div id="wlList" class="card list-card"></div>
+        <div id="appListCard" class="card list-card">
+          <div class="wl-empty">正在读取已安装应用与图标...</div>
+        </div>
+
+        <!-- Collapsible Manual Add for Power Users -->
+        <details class="card manual-box">
+          <summary>高级：手动添加系统应用包名</summary>
+          <div class="input-row">
+            <input type="text" id="wlInput" placeholder="输入包名，如 com.xiaomi.xmsf" autocomplete="off" />
+            <button id="btnAddWl" class="btn btn-primary btn-small">添加</button>
+          </div>
+        </details>
 
         <div class="card note-card">
-          <strong>硬编码系统核心保护（不可移除）</strong>
-          <p>system_server、surfaceflinger、SystemUI、电话/短信/IMS、默认桌面、蓝牙/NFC、正在播放音频的进程、adbd、KernelSU Next 与 Scene 均受底层永久保护。</p>
+          <strong>硬编码系统核心保护（无需手动添加）</strong>
+          <p>system_server、SystemUI、电话/短信/IMS、默认桌面、蓝牙/NFC、正在播放音乐/使用高精度 GPS 导航的进程、KernelSU Next 与 Scene 均受底层永久保护。</p>
         </div>
       </section>
 
