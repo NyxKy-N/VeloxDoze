@@ -13,7 +13,7 @@
       <div>
         <div class="brand-row">
           <h1 class="brand-title">VeloxDoze</h1>
-          <span class="version-pill" id="versionPill">v1.1.0</span>
+          <span class="version-pill" id="versionPill">v1.2.0</span>
         </div>
         <p class="brand-sub">Qualcomm WALT · 零妥协流畅省电引擎</p>
       </div>
@@ -81,6 +81,23 @@
             </div>
             <div class="metric-sub" id="sWakeDelta" style="margin-top: 8px;">IPA +0 · Rx +0 · Alarm +0</div>
           </div>
+          <!-- Multi-session SVG Trend Chart -->
+          <div id="trendWrap" class="trend-wrap hidden">
+            <div class="row-between" style="margin-bottom: 6px;">
+              <span class="metric-label">历史息屏耗电率趋势 (%/h)</span>
+              <span class="metric-sub" id="trendCount">最近 0 次</span>
+            </div>
+            <div id="trendChart" class="trend-chart"></div>
+          </div>
+        </div>
+
+        <!-- Power Culprit Top 5 Scanner (On-demand, zero dashboard lag) -->
+        <div class="row-between" style="margin: 18px 4px 8px;">
+          <h2 class="section-label" style="margin: 0;">耗电内鬼排查 (Top 5 定时唤醒)</h2>
+          <button id="btnScanCulprits" class="btn btn-small btn-secondary">一键扫描</button>
+        </div>
+        <div id="culpritCard" class="card list-card">
+          <div class="wl-empty">点击右上角「一键扫描」按需分析后台高唤醒应用（不拖慢仪表盘打开速度）。</div>
         </div>
 
         <h2 class="section-label">核心实时指标</h2>
@@ -314,6 +331,15 @@
           <div class="hero-actions" style="margin-top: 12px;">
             <button id="btnFullRollback" class="btn btn-danger-ghost">停止并完整回滚</button>
             <button id="btnClearDisable" class="btn btn-secondary">清除禁用标记</button>
+          </div>
+        </div>
+
+        <div class="card form-card">
+          <strong>配置与白名单备份</strong>
+          <div class="hint">一键导出/导入 settings.conf 与白名单至 /sdcard/Download/VeloxDoze_backup.json</div>
+          <div class="hero-actions" style="margin-top: 10px;">
+            <button id="btnExportCfg" class="btn btn-secondary">导出备份</button>
+            <button id="btnImportCfg" class="btn btn-primary">导入还原</button>
           </div>
         </div>
 

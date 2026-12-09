@@ -1,7 +1,7 @@
 id=velox_doze
 name=VeloxDoze
-version=v1.1.0
-versionCode=110
+version=v1.2.0
+versionCode=120
 author=NyxKy-N
-description=Zero-compromise foreground fluidity & deep screen-off power saving for Qualcomm WALT/KernelSU devices, with native WebUI & 5-layer bootloop guard.
+description=Zero-compromise foreground fluidity & event-driven deep screen-off power saving for Qualcomm WALT/KernelSU devices, with ultra-fast WebUI & 5-layer bootloop guard.
 updateJson=https://raw.githubusercontent.com/NyxKy-N/VeloxDoze/main/update.json

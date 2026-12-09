@@ -501,6 +501,35 @@ input[type="range"] {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+.trend-wrap {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.trend-chart {
+  width: 100%;
+  height: 76px;
+}
+
+.trend-chart svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.wake-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--red-soft);
+  color: #ff857d;
+  border: 1px solid rgba(255, 69, 58, 0.28);
+  flex-shrink: 0;
+}
+
 .search-wrap {
   margin-top: 12px;
 }

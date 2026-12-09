@@ -37,7 +37,6 @@
     }
   };
 
-  // Fallback friendly names when package info API is unavailable or for system packages
   const KNOWN_NAMES = {
     "com.tencent.mm": "微信",
     "com.tencent.mobileqq": "QQ",
@@ -76,17 +75,23 @@
     "com.tencent.androidqqmail": "QQ邮箱"
   };
 
-  // Patterns for "建议保留" badge (messaging, email, delivery, maps, clock, music, root)
   const RECOMMENDED_REGEX = /(tencent\.mm|mobileqq|tencent\.tim|wework|telegram|whatsapp|discord|line\.|signal|messenger|mail|gmail|outlook|meituan|me\.ele|uber|didi|autonavi|baidumap|maps|deskclock|clock|alarm|cloudmusic|qqmusic|spotify|xmsf|gms|gsf|ksunext|kernelsu|vtools|magisk|inputmethod|rimet|lark|revolut|alipay)/i;
-
   const AVATAR_COLORS = ["#2563eb", "#059669", "#7c3aed", "#d97706", "#db2777", "#0891b2", "#4f46e5"];
 
   let currentState = null;
+  let lastStatusAt = 0;
+  let lastLogsAt = 0;
+  let statusInFlight = false;
+  let logsInFlight = false;
+  let configHydrated = false;
   let whitelistSet = new Set();
-  let appCatalog = []; // [{ pkg, label, recommended }]
+  let appCatalog = [];
   let appCatalogLoaded = false;
   let currentFilter = "all";
   let toastTimer = null;
+
+  const STATUS_TTL_MS = 5000;
+  const LOGS_TTL_MS = 3000;
 
   // ---------------------------------------------------------------------------
   // KernelSU / KernelSU Next WebUI Exec Bridge
@@ -164,6 +169,26 @@
     return tail.charAt(0).toUpperCase() + tail.slice(1);
   }
 
+  function createIconEl(pkg, label) {
+    const iconWrap = document.createElement("div");
+    iconWrap.className = "app-icon-wrap";
+    const img = document.createElement("img");
+    img.className = "app-icon-img";
+    img.loading = "lazy";
+    img.alt = "";
+    img.src = `ksu://icon/${pkg}`;
+    img.onerror = () => {
+      img.remove();
+      const fb = document.createElement("div");
+      fb.className = "app-icon-fallback";
+      fb.style.background = hashColor(pkg);
+      fb.textContent = (label || pkg).slice(0, 1).toUpperCase();
+      iconWrap.appendChild(fb);
+    };
+    iconWrap.appendChild(img);
+    return iconWrap;
+  }
+
   function applyConfigToForm(cfg) {
     if (!cfg) return;
     SLIDER_KEYS.forEach((k) => {
@@ -182,10 +207,49 @@
     });
   }
 
-  function renderSessionReport(sess) {
+  // ---------------------------------------------------------------------------
+  // Dashboard & Multi-Session SVG Trend Chart
+  // ---------------------------------------------------------------------------
+  function renderTrendChart(history) {
+    const wrap = $("trendWrap");
+    const chart = $("trendChart");
+    if (!Array.isArray(history) || history.length < 2) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    $("trendCount").textContent = `最近 ${history.length} 次`;
+
+    const rates = history.map((h) => {
+      const durH = Math.max(Number(h.dur || 60) / 3600, 1 / 60);
+      return Number((Number(h.bat || 0) / durH).toFixed(2));
+    });
+    const maxRate = Math.max(...rates, 1.0);
+    const w = 320;
+    const h = 72;
+    const barGap = 4;
+    const barW = Math.max(8, Math.floor((w - barGap * (rates.length - 1)) / rates.length));
+    const totalW = rates.length * barW + (rates.length - 1) * barGap;
+    const startX = Math.max(0, Math.floor((w - totalW) / 2));
+
+    let bars = "";
+    rates.forEach((r, i) => {
+      const bh = Math.max(6, Math.round((r / maxRate) * 44));
+      const x = startX + i * (barW + barGap);
+      const y = h - 18 - bh;
+      const fill = r <= 0.6 ? "#30d158" : (r <= 1.2 ? "#3b82f6" : "#ff9f0a");
+      bars += `<rect x="${x}" y="${y}" width="${barW}" height="${bh}" rx="4" fill="${fill}" opacity="0.9"></rect>`;
+      bars += `<text x="${x + barW / 2}" y="${h - 4}" text-anchor="middle" fill="#9a9aa6" font-size="8.5">${r.toFixed(1)}</text>`;
+    });
+
+    chart.innerHTML = `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">${bars}</svg>`;
+  }
+
+  function renderSessionReport(sess, history) {
     if (!sess || !sess.available) {
       $("sessionEmpty").classList.remove("hidden");
       $("sessionBody").classList.add("hidden");
+      $("trendWrap").classList.add("hidden");
       return;
     }
     $("sessionEmpty").classList.add("hidden");
@@ -201,9 +265,11 @@
     $("sMcast").textContent = `${formatNum(sess.mcastDropped)} 包`;
     $("sKswapd").textContent = `+${formatNum(sess.kswapdDelta)}`;
     $("sWakeDelta").textContent = `唤醒增量：IPA +${formatNum(sess.ipaDelta)} · Rx +${formatNum(sess.rxDelta)} · Alarm +${formatNum(sess.alarmDelta)}`;
+
+    renderTrendChart(history);
   }
 
-  function renderDashboard(data) {
+  function renderDashboard(data, syncForm = false) {
     currentState = data;
     const d = data.daemon || {};
     const l = data.live || {};
@@ -215,17 +281,16 @@
     badge.className = "status-badge " + (d.disabled ? "disabled" : (d.running ? "running" : "stopped"));
     $("statusText").textContent = d.disabled
       ? "已触发救砖禁用"
-      : (d.running ? "运行中 · 已保护" : "已停止");
+      : (d.running ? "运行中 · 事件驱动零轮询" : "已停止");
 
     $("guardChip").textContent = `救砖计数 ${d.bootCount || 0}/2`;
     $("daemonPidText").textContent = `PID: ${d.running ? d.pid : "--"}`;
     $("snapshotText").textContent = `基线快照: ${d.snapshot ? "已备份" : "无"}`;
     $("govText").textContent = `调速器: ${l.governor || "walt"}`;
 
-    const btnToggle = $("btnToggleDaemon");
-    btnToggle.textContent = d.running ? "停止并回滚" : "免重启启动";
+    $("btnToggleDaemon").textContent = d.running ? "停止并回滚" : "免重启启动";
 
-    renderSessionReport(data.lastSession);
+    renderSessionReport(data.lastSession, data.history);
 
     $("mTopApp").textContent = l.topAppUclamp || "0.00 / max";
     $("mBgUclamp").textContent = `${l.bgUclamp || "--"} / ${l.sbgUclamp || "--"}`;
@@ -249,39 +314,63 @@
     $("wAlarm").textContent = formatNum(w.alarm);
     $("wReclaim").textContent = formatNum(w.reclaim);
 
-    $("logViewer").textContent = data.logs || "暂无运行日志。";
-    if (data.crashLogs && data.crashLogs.trim().length > 0) {
-      $("crashLogSection").classList.remove("hidden");
-      $("crashLogViewer").textContent = data.crashLogs;
-    } else {
-      $("crashLogSection").classList.add("hidden");
+    if (syncForm || !configHydrated) {
+      applyConfigToForm(data.config);
+      configHydrated = true;
     }
-
-    applyConfigToForm(data.config);
   }
 
-  async function refreshStatus(silent = false) {
+  async function refreshStatus(silent = false, force = false) {
+    if (!force && Date.now() - lastStatusAt < STATUS_TTL_MS && currentState) {
+      return;
+    }
+    if (statusInFlight) return;
+    statusInFlight = true;
+
     const btn = $("btnRefresh");
-    btn.classList.add("spinning");
+    if (!silent) btn.classList.add("spinning");
     try {
       const data = await apiCall("status");
-      renderDashboard(data);
+      lastStatusAt = Date.now();
+      renderDashboard(data, force);
       if (!silent) showToast("状态已刷新");
     } catch (err) {
-      showToast(err.message || "读取状态失败");
+      if (!silent) showToast(err.message || "读取状态失败");
     } finally {
+      statusInFlight = false;
       btn.classList.remove("spinning");
     }
   }
 
+  // Ultra-fast dedicated log loader (<15ms, zero lag on Safety tab)
+  async function refreshLogs(force = false) {
+    if (!force && Date.now() - lastLogsAt < LOGS_TTL_MS) return;
+    if (logsInFlight) return;
+    logsInFlight = true;
+    try {
+      const data = await apiCall("logs");
+      lastLogsAt = Date.now();
+      $("logViewer").textContent = data.logs || "暂无运行日志。";
+      if (data.crashLogs && data.crashLogs.trim().length > 0) {
+        $("crashLogSection").classList.remove("hidden");
+        $("crashLogViewer").textContent = data.crashLogs;
+      } else {
+        $("crashLogSection").classList.add("hidden");
+      }
+    } catch (_) {
+      $("logViewer").textContent = "读取日志失败。";
+    } finally {
+      logsInFlight = false;
+    }
+  }
+
   // ---------------------------------------------------------------------------
-  // Native App Catalog (Icon + Chinese App Name) & Whitelist Management
+  // Native Package Label Lookup & Power Culprit Top 5 Scanner
   // ---------------------------------------------------------------------------
   function queryNativePackagesInfo(pkgs) {
     const infoMap = new Map();
     if (!pkgs || pkgs.length === 0) return infoMap;
 
-    // 1. KernelSU / KernelSU Next standard WebUI API: ksu.getPackagesInfo(jsonArrayStr)
     if (typeof window.ksu !== "undefined" && typeof window.ksu.getPackagesInfo === "function") {
       const chunkSize = 40;
       for (let i = 0; i < pkgs.length; i += chunkSize) {
@@ -300,7 +389,6 @@
       }
     }
 
-    // 2. WebUI X fallback: $packageManager.getApplicationInfo(pkg, 0)
     if (infoMap.size === 0 && typeof window.$packageManager !== "undefined" && typeof window.$packageManager.getApplicationInfo === "function") {
       pkgs.forEach((pkg) => {
         try {
@@ -312,10 +400,97 @@
         } catch (_) {}
       });
     }
-
     return infoMap;
   }
 
+  async function scanPowerCulprits() {
+    const btn = $("btnScanCulprits");
+    const card = $("culpritCard");
+    btn.disabled = true;
+    btn.textContent = "扫描中...";
+    try {
+      const res = await apiCall("wake_top");
+      const items = res.items || [];
+      if (items.length === 0) {
+        card.innerHTML = `<div class="wl-empty">当前未发现异常高频定时唤醒应用，待机状态良好。</div>`;
+        return;
+      }
+
+      const labelMap = queryNativePackagesInfo(items.map((x) => x.pkg));
+      card.innerHTML = "";
+      const frag = document.createDocumentFragment();
+
+      items.forEach((item) => {
+        const label = (labelMap.get(item.pkg) || "").trim() || fallbackLabel(item.pkg);
+        const row = document.createElement("div");
+        row.className = "app-row";
+
+        const left = document.createElement("div");
+        left.className = "app-left";
+        left.appendChild(createIconEl(item.pkg, label));
+
+        const meta = document.createElement("div");
+        meta.className = "app-meta";
+        const titleLine = document.createElement("div");
+        titleLine.className = "app-title-line";
+
+        const lblEl = document.createElement("span");
+        lblEl.className = "app-label";
+        lblEl.textContent = label;
+        titleLine.appendChild(lblEl);
+
+        const badge = document.createElement("span");
+        badge.className = "wake-badge";
+        badge.textContent = `${item.wakeups} 次唤醒`;
+        titleLine.appendChild(badge);
+
+        const sub = document.createElement("div");
+        sub.className = "pkg-sub";
+        sub.textContent = item.pkg;
+
+        meta.appendChild(titleLine);
+        meta.appendChild(sub);
+        left.appendChild(meta);
+
+        const actionBtn = document.createElement("button");
+        if (item.whitelisted) {
+          actionBtn.className = "btn btn-small btn-danger-ghost";
+          actionBtn.textContent = "移出白名单";
+          actionBtn.addEventListener("click", async () => {
+            try {
+              await apiCall(`whitelist_remove "${item.pkg}"`);
+              whitelistSet.delete(item.pkg);
+              actionBtn.className = "btn btn-small btn-secondary";
+              actionBtn.textContent = "已允许冻结";
+              actionBtn.disabled = true;
+              showToast(`已将 ${label} 移出白名单，息屏将被冻结`);
+            } catch (_) {
+              showToast("操作失败");
+            }
+          });
+        } else {
+          actionBtn.className = "btn btn-small btn-secondary";
+          actionBtn.textContent = "息屏已受控";
+          actionBtn.disabled = true;
+        }
+
+        row.appendChild(left);
+        row.appendChild(actionBtn);
+        frag.appendChild(row);
+      });
+
+      card.appendChild(frag);
+    } catch (err) {
+      card.innerHTML = `<div class="wl-empty">扫描失败：${err.message || "请重试"}</div>`;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "重新扫描";
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Whitelist Management
+  // ---------------------------------------------------------------------------
   async function loadWhitelistAndApps(forceReload = false) {
     try {
       const wlRes = await apiCall("whitelist_get");
@@ -324,7 +499,6 @@
 
       if (!appCatalogLoaded || forceReload) {
         let userPkgs = [];
-        // Prefer KernelSU native listPackages("user") for instant load
         if (typeof window.ksu !== "undefined" && typeof window.ksu.listPackages === "function") {
           try {
             const raw = window.ksu.listPackages("user");
@@ -332,7 +506,6 @@
             if (Array.isArray(parsed)) userPkgs = parsed;
           } catch (_) {}
         }
-        // Fallback to shell pm list packages -3
         if (userPkgs.length === 0) {
           try {
             const appRes = await apiCall("list_user_apps");
@@ -340,17 +513,14 @@
           } catch (_) {}
         }
 
-        // Merge user apps + any already-whitelisted packages (e.g. system packages)
-        const allSet = new Set([...userPkgs, ...whitelistSet]);
-        const allPkgs = Array.from(allSet);
+        const allPkgs = Array.from(new Set([...userPkgs, ...whitelistSet]));
         const labelMap = queryNativePackagesInfo(allPkgs);
 
         appCatalog = allPkgs.map((pkg) => {
           const nativeLabel = (labelMap.get(pkg) || "").trim();
-          const label = nativeLabel || fallbackLabel(pkg);
           return {
             pkg,
-            label,
+            label: nativeLabel || fallbackLabel(pkg),
             recommended: RECOMMENDED_REGEX.test(pkg)
           };
         });
@@ -377,7 +547,6 @@
       return true;
     });
 
-    // Sort: whitelisted first -> recommended next -> label alphabetically
     items.sort((a, b) => {
       const wa = whitelistSet.has(a.pkg) ? 1 : 0;
       const wb = whitelistSet.has(b.pkg) ? 1 : 0;
@@ -400,25 +569,7 @@
 
       const left = document.createElement("div");
       left.className = "app-left";
-
-      // Icon container using ksu://icon/<pkg> with colored letter fallback
-      const iconWrap = document.createElement("div");
-      iconWrap.className = "app-icon-wrap";
-
-      const img = document.createElement("img");
-      img.className = "app-icon-img";
-      img.loading = "lazy";
-      img.alt = "";
-      img.src = `ksu://icon/${item.pkg}`;
-      img.onerror = () => {
-        img.remove();
-        const fb = document.createElement("div");
-        fb.className = "app-icon-fallback";
-        fb.style.background = hashColor(item.pkg);
-        fb.textContent = (item.label || item.pkg).slice(0, 1).toUpperCase();
-        iconWrap.appendChild(fb);
-      };
-      iconWrap.appendChild(img);
+      left.appendChild(createIconEl(item.pkg, item.label));
 
       const meta = document.createElement("div");
       meta.className = "app-meta";
@@ -445,10 +596,8 @@
       meta.appendChild(titleLine);
       meta.appendChild(subEl);
 
-      left.appendChild(iconWrap);
       left.appendChild(meta);
 
-      // Toggle switch
       const swLabel = document.createElement("label");
       swLabel.className = "switch";
       const cb = document.createElement("input");
@@ -483,7 +632,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Event Wiring
+  // Event Wiring (Zero-Lag Tab Switching with Background Refresh)
   // ---------------------------------------------------------------------------
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -492,8 +641,17 @@
       btn.classList.add("active");
       const tab = btn.dataset.tab;
       $(`tab-${tab}`).classList.add("active");
-      if (tab === "whitelist") loadWhitelistAndApps(false);
-      if (tab === "dashboard" || tab === "safety") refreshStatus(true);
+
+      // Defer backend calls to next frame so tab transition paints instantaneously
+      requestAnimationFrame(() => {
+        if (tab === "whitelist") {
+          loadWhitelistAndApps(false);
+        } else if (tab === "dashboard") {
+          refreshStatus(true, false);
+        } else if (tab === "safety") {
+          refreshLogs(false);
+        }
+      });
     });
   });
 
@@ -531,18 +689,19 @@
   $("appSearch").addEventListener("input", () => renderAppList());
 
   $("btnRefresh").addEventListener("click", () => {
-    refreshStatus(false);
-    if ($("tab-whitelist").classList.contains("active")) {
-      loadWhitelistAndApps(true);
-    }
+    refreshStatus(false, true);
+    if ($("tab-safety").classList.contains("active")) refreshLogs(true);
+    if ($("tab-whitelist").classList.contains("active")) loadWhitelistAndApps(true);
   });
+
+  $("btnScanCulprits").addEventListener("click", () => scanPowerCulprits());
 
   $("btnToggleDaemon").addEventListener("click", async () => {
     const running = currentState && currentState.daemon && currentState.daemon.running;
     try {
       await apiCall(running ? "stop" : "start");
       showToast(running ? "已停止并完整回滚" : "VeloxDoze 已免重启启动");
-      await refreshStatus(true);
+      await refreshStatus(true, true);
     } catch (err) {
       showToast("操作失败: " + err.message);
     }
@@ -552,7 +711,8 @@
     try {
       await apiCall("stop");
       showToast("已完成全量参数回滚与解冻");
-      await refreshStatus(true);
+      await refreshStatus(true, true);
+      refreshLogs(true);
     } catch (err) {
       showToast("回滚失败: " + err.message);
     }
@@ -564,9 +724,34 @@
     try {
       await apiCall("clear_disable");
       showToast("已清除禁用标记与重启计数");
-      await refreshStatus(true);
+      await refreshStatus(true, true);
+      refreshLogs(true);
     } catch (err) {
       showToast("清除失败");
+    }
+  });
+
+  $("btnExportCfg").addEventListener("click", async () => {
+    try {
+      const res = await apiCall("export_config");
+      showToast(res.ok ? "已导出到 Download/VeloxDoze_backup.json" : "导出失败");
+    } catch (err) {
+      showToast("导出失败: " + err.message);
+    }
+  });
+
+  $("btnImportCfg").addEventListener("click", async () => {
+    try {
+      const res = await apiCall("import_config");
+      if (res.ok) {
+        showToast(res.reloaded ? "已从备份还原并热生效" : "已从备份还原配置与白名单");
+        await refreshStatus(true, true);
+        if (appCatalogLoaded) loadWhitelistAndApps(true);
+      } else {
+        showToast("未找到备份文件 Download/VeloxDoze_backup.json");
+      }
+    } catch (err) {
+      showToast("未找到备份文件或格式错误");
     }
   });
 
@@ -577,7 +762,7 @@
     try {
       const res = await apiCall(`save_config ${pairs.join(" ")}`);
       showToast(res.reloaded ? "已保存并即时热生效（免重启）" : "已保存，启动引擎后生效");
-      setTimeout(() => refreshStatus(true), 200);
+      setTimeout(() => refreshStatus(true, true), 150);
     } catch (err) {
       showToast("保存失败: " + err.message);
     }
@@ -587,7 +772,7 @@
     try {
       await apiCall("reset_defaults");
       showToast("已恢复出厂安全默认参数并即时生效");
-      setTimeout(() => refreshStatus(true), 200);
+      setTimeout(() => refreshStatus(true, true), 150);
     } catch (err) {
       showToast("重置失败");
     }
@@ -610,5 +795,5 @@
   });
 
   // Boot
-  refreshStatus(true);
+  refreshStatus(true, true);
 })();

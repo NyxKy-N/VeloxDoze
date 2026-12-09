@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # ==============================================================================
-# VeloxDoze Power & Fluidity State Machine Daemon (v1.1.0)
+# VeloxDoze Power & Fluidity State Machine Daemon (v1.2.0 - Event Driven)
 # ==============================================================================
 # NOTE: Intentionally NO `set -e` so transient errors never leave broken state.
 
@@ -14,6 +14,9 @@ export VELOX_MODDIR="$MODDIR"
 SETTINGS_FILE="$MODDIR/config/settings.conf"
 SESSION_START_FILE="$STATE_DIR/session_start.env"
 LAST_SESSION_FILE="$STATE_DIR/last_session.env"
+HISTORY_FILE="$STATE_DIR/history.jsonl"
+WAKEUP_CACHE_FILE="$STATE_DIR/wakeup_paths.env"
+KSWAPD_PID_CACHE="$STATE_DIR/kswapd.pid"
 
 # Safe defaults (overridden & double-clamped by load_safe_settings)
 SWAPPINESS=60
@@ -29,9 +32,8 @@ ENABLE_MCAST_FILTER=1
 ENABLE_DEEP_DOZE=1
 ENABLE_WIFI_PS=1
 
-POLL_SCREEN_ON=5                                 # Low-overhead polling when screen is ON
-POLL_SCREEN_OFF=10                               # Even lower overhead when screen is OFF
-POLL_DOZE_DEEP=20                                # Adaptive backoff once deep doze active
+# High-speed download exemption threshold (150 KB/s)
+DL_EXEMPT_BPS=153600
 
 # Hardcoded System Protection List (NEVER frozen, NEVER restricted)
 PROTECTED_PKGS="
@@ -69,14 +71,55 @@ DOZE_ENGAGED=0
 STOP_REQUESTED=0
 RELOAD_REQUESTED=0
 BG_CPUSET_CORES="0-3"
+BACKLIGHT_NODE=""
+WAIT_CHILD_PID=""
 
 # ------------------------------------------------------------------------------
-# Dynamic Little-Core Topology Detection (Supports 2+6, 1+3+4, 4+4, etc.)
+# Hardware Node Discovery & Caching (Zero Repeated Directory Scans)
 # ------------------------------------------------------------------------------
+detect_backlight_node() {
+  for cand in \
+    /sys/class/backlight/panel0-backlight/brightness \
+    /sys/class/backlight/backlight/brightness \
+    /sys/class/leds/lcd-backlight/brightness
+  do
+    if [ -r "$cand" ]; then
+      BACKLIGHT_NODE="$cand"
+      return 0
+    fi
+  done
+  for cand in /sys/class/backlight/*/brightness; do
+    if [ -r "$cand" ]; then
+      BACKLIGHT_NODE="$cand"
+      return 0
+    fi
+  done
+  BACKLIGHT_NODE=""
+}
+
+build_wakeup_cache() {
+  w_ipa=""; w_rx=""; w_alm=""; w_rec=""
+  for w in /sys/class/wakeup/wakeup*; do
+    [ -d "$w" ] || continue
+    n=$(cat "$w/name" 2>/dev/null)
+    case "$n" in
+      IPA_WS) w_ipa="$w/event_count" ;;
+      qcom_rx_wakelock) w_rx="$w/event_count" ;;
+      alarmtimer.2.auto) w_alm="$w/event_count" ;;
+      reclaim_wakeup_source) w_rec="$w/event_count" ;;
+    esac
+  done
+  cat <<EOF > "$WAKEUP_CACHE_FILE"
+W_IPA='${w_ipa}'
+W_RX='${w_rx}'
+W_ALARM='${w_alm}'
+W_RECLAIM='${w_rec}'
+EOF
+}
+
 detect_bg_cpuset() {
   rel=$(safe_read /sys/devices/system/cpu/cpufreq/policy0/related_cpus)
   if [ -n "$rel" ]; then
-    # Take up to first 4 cores of policy0 so 2+6 topologies keep bg on 0-3
     first=$(printf '%s' "$rel" | awk '{print $1}')
     cnt=$(printf '%s' "$rel" | awk '{print NF}')
     if [ "$cnt" -gt 4 ]; then
@@ -152,39 +195,55 @@ load_safe_settings() {
 }
 
 # ------------------------------------------------------------------------------
-# Signal Traps: Graceful Exit & Hot Reload
+# Signal Traps: Clean Child Waiters, Graceful Exit & Hot Reload
 # ------------------------------------------------------------------------------
+kill_wait_child() {
+  if [ -n "$WAIT_CHILD_PID" ]; then
+    kill "$WAIT_CHILD_PID" 2>/dev/null
+    WAIT_CHILD_PID=""
+  fi
+}
+
 handle_signal() {
   STOP_REQUESTED=1
+  kill_wait_child
   log_msg "INFO" "Received termination signal; initiating safe rollback..."
   rollback_all "signal_trap"
   exit 0
 }
 handle_reload() {
   RELOAD_REQUESTED=1
+  kill_wait_child
 }
 trap handle_signal TERM INT HUP
 trap handle_reload USR1
 
 # ------------------------------------------------------------------------------
-# Telemetry Helpers for Screen-OFF Session Delta Report
+# Fast Cached Telemetry & Multi-Day History JSONL
 # ------------------------------------------------------------------------------
-read_wakeup_ec() {
-  target_name="$1"
-  for w in /sys/class/wakeup/wakeup*; do
-    [ -d "$w" ] || continue
-    n=$(cat "$w/name" 2>/dev/null)
-    if [ "$n" = "$target_name" ]; then
-      ec=$(cat "$w/event_count" 2>/dev/null | tr -dc '0-9')
-      printf '%s' "${ec:-0}"
-      return 0
-    fi
-  done
-  printf '0'
+read_cached_wakeups() {
+  [ -f "$WAKEUP_CACHE_FILE" ] || build_wakeup_cache
+  # shellcheck disable=SC1090
+  . "$WAKEUP_CACHE_FILE"
+  CUR_IPA=0; CUR_RX=0; CUR_ALARM=0
+  [ -r "$W_IPA" ] && CUR_IPA=$(cat "$W_IPA" 2>/dev/null | tr -dc '0-9')
+  [ -r "$W_RX" ] && CUR_RX=$(cat "$W_RX" 2>/dev/null | tr -dc '0-9')
+  [ -r "$W_ALARM" ] && CUR_ALARM=$(cat "$W_ALARM" 2>/dev/null | tr -dc '0-9')
+  : "${CUR_IPA:=0}" "${CUR_RX:=0}" "${CUR_ALARM:=0}"
 }
 
 read_kswapd_ticks() {
-  kpid=$(ps -A 2>/dev/null | awk '/\[kswapd0\]/{print $2; exit}')
+  kpid=""
+  if [ -r "$KSWAPD_PID_CACHE" ]; then
+    cpid=$(cat "$KSWAPD_PID_CACHE" 2>/dev/null | tr -dc '0-9')
+    if [ -n "$cpid" ] && [ "$(cat "/proc/$cpid/comm" 2>/dev/null)" = "kswapd0" ]; then
+      kpid="$cpid"
+    fi
+  fi
+  if [ -z "$kpid" ]; then
+    kpid=$(ps -A 2>/dev/null | awk '/\[kswapd0\]/{print $2; exit}')
+    [ -n "$kpid" ] && printf '%s\n' "$kpid" > "$KSWAPD_PID_CACHE" 2>/dev/null
+  fi
   if [ -n "$kpid" ]; then
     tk=$(awk '{print ($14+$15)}' "/proc/$kpid/stat" 2>/dev/null | tr -dc '0-9')
     printf '%s' "${tk:-0}"
@@ -194,6 +253,10 @@ read_kswapd_ticks() {
 }
 
 read_battery_level() {
+  if [ -r /sys/class/power_supply/battery/capacity ]; then
+    lvl=$(cat /sys/class/power_supply/battery/capacity 2>/dev/null | tr -dc '0-9')
+    [ -n "$lvl" ] && { printf '%s' "$lvl"; return 0; }
+  fi
   lvl=$(dumpsys battery 2>/dev/null | awk '/level:/ {print $2; exit}' | tr -dc '0-9')
   printf '%s' "${lvl:-0}"
 }
@@ -208,16 +271,14 @@ record_session_start() {
   ts_now=$(date +%s 2>/dev/null)
   bat_now=$(read_battery_level)
   ks_now=$(read_kswapd_ticks)
-  ipa_now=$(read_wakeup_ec "IPA_WS")
-  rx_now=$(read_wakeup_ec "qcom_rx_wakelock")
-  alm_now=$(read_wakeup_ec "alarmtimer.2.auto")
+  read_cached_wakeups
   cat <<EOF > "$SESSION_START_FILE"
 S_TS=${ts_now:-0}
 S_BAT=${bat_now:-0}
 S_KSWAPD=${ks_now:-0}
-S_IPA=${ipa_now:-0}
-S_RX=${rx_now:-0}
-S_ALARM=${alm_now:-0}
+S_IPA=${CUR_IPA:-0}
+S_RX=${CUR_RX:-0}
+S_ALARM=${CUR_ALARM:-0}
 EOF
 }
 
@@ -233,23 +294,22 @@ finalize_session_report() {
 
   bat_end=$(read_battery_level)
   ks_end=$(read_kswapd_ticks)
-  ipa_end=$(read_wakeup_ec "IPA_WS")
-  rx_end=$(read_wakeup_ec "qcom_rx_wakelock")
-  alm_end=$(read_wakeup_ec "alarmtimer.2.auto")
+  read_cached_wakeups
   mcast_drop=$(read_mcast_dropped)
 
   d_bat=$(( ${S_BAT:-0} - ${bat_end:-0} ))
   [ "$d_bat" -lt 0 ] && d_bat=0
   d_ks=$(( ${ks_end:-0} - ${S_KSWAPD:-0} ))
   [ "$d_ks" -lt 0 ] && d_ks=0
-  d_ipa=$(( ${ipa_end:-0} - ${S_IPA:-0} ))
+  d_ipa=$(( ${CUR_IPA:-0} - ${S_IPA:-0} ))
   [ "$d_ipa" -lt 0 ] && d_ipa=0
-  d_rx=$(( ${rx_end:-0} - ${S_RX:-0} ))
+  d_rx=$(( ${CUR_RX:-0} - ${S_RX:-0} ))
   [ "$d_rx" -lt 0 ] && d_rx=0
-  d_alm=$(( ${alm_end:-0} - ${S_ALARM:-0} ))
+  d_alm=$(( ${CUR_ALARM:-0} - ${S_ALARM:-0} ))
   [ "$d_alm" -lt 0 ] && d_alm=0
 
   end_str=$(date '+%H:%M:%S' 2>/dev/null)
+  short_ts=$(date '+%m-%d %H:%M' 2>/dev/null)
   cat <<EOF > "$LAST_SESSION_FILE"
 LAST_END_TIME='${end_str}'
 LAST_DURATION_SEC=${dur}
@@ -260,6 +320,14 @@ LAST_RX_DELTA=${d_rx}
 LAST_ALARM_DELTA=${d_alm}
 LAST_MCAST_DROPPED=${mcast_drop:-0}
 EOF
+
+  # Append compact record to history.jsonl (keep latest 14 sessions)
+  printf '{"ts":"%s","dur":%s,"bat":%s,"mcast":%s,"ks":%s}\n' \
+    "$short_ts" "$dur" "$d_bat" "${mcast_drop:-0}" "$d_ks" >> "$HISTORY_FILE" 2>/dev/null
+  if [ -f "$HISTORY_FILE" ]; then
+    tail -n 14 "$HISTORY_FILE" > "${HISTORY_FILE}.tmp" 2>/dev/null && mv -f "${HISTORY_FILE}.tmp" "$HISTORY_FILE" 2>/dev/null
+  fi
+
   log_msg "INFO" "Screen-OFF report: dur=${dur}s bat=-${d_bat}% kswapd=+${d_ks} ipa=+${d_ipa} rx=+${d_rx} mcast_drop=${mcast_drop:-0}"
 }
 
@@ -307,9 +375,15 @@ apply_vm_and_zram_tuning() {
 }
 
 # ------------------------------------------------------------------------------
-# Screen State & Hotspot/Casting Detection
+# Ultra-Fast Screen State & Scenario Protections
 # ------------------------------------------------------------------------------
 is_screen_on() {
+  if [ -n "$BACKLIGHT_NODE" ] && [ -r "$BACKLIGHT_NODE" ]; then
+    br=$(cat "$BACKLIGHT_NODE" 2>/dev/null | tr -dc '0-9')
+    if [ -n "$br" ]; then
+      [ "$br" -gt 0 ] && return 0 || return 1
+    fi
+  fi
   pw=$(dumpsys power 2>/dev/null | grep -m1 "mWakefulness=")
   case "$pw" in
     *Awake*) return 0 ;;
@@ -318,15 +392,59 @@ is_screen_on() {
 }
 
 is_hotspot_or_casting_active() {
-  # 1. Check active SoftAP / Wi-Fi hotspot interfaces
   if ip -o link show up 2>/dev/null | grep -qE ' (ap[0-9]|wlan1|softap|swlan)'; then
     return 0
   fi
-  # 2. Check active Wi-Fi Display / Virtual Screen Casting
   if dumpsys display 2>/dev/null | grep -qE 'type WIFI|type VIRTUAL.*STATE_ON'; then
     return 0
   fi
   return 1
+}
+
+read_total_net_bytes() {
+  total=0
+  for p in /sys/class/net/wlan0/statistics/rx_bytes /sys/class/net/wlan0/statistics/tx_bytes /sys/class/net/rmnet_data*/statistics/rx_bytes /sys/class/net/rmnet_data*/statistics/tx_bytes; do
+    [ -r "$p" ] || continue
+    b=$(cat "$p" 2>/dev/null | tr -dc '0-9')
+    [ -n "$b" ] && total=$((total + b))
+  done
+  printf '%s' "$total"
+}
+
+is_active_download_running() {
+  b1=$(read_total_net_bytes)
+  sleep 1
+  b2=$(read_total_net_bytes)
+  rate=$((b2 - b1))
+  if [ "$rate" -ge "$DL_EXEMPT_BPS" ]; then
+    log_msg "INFO" "Active background transfer detected (${rate} B/s >= ${DL_EXEMPT_BPS} B/s) -> deferring app freeze."
+    return 0
+  fi
+  return 1
+}
+
+# ------------------------------------------------------------------------------
+# Event-Driven Sleep Waiter (Zero-Polling During Deep Screen-OFF)
+# ------------------------------------------------------------------------------
+wait_for_screen_event() {
+  timeout_sec="${1:-0}"
+  if command -v logcat >/dev/null 2>&1; then
+    now_ts=$(date '+%m-%d %H:%M:%S.000' 2>/dev/null)
+    if [ "$timeout_sec" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+      timeout "$timeout_sec" logcat -b events -T "$now_ts" -m 1 -v raw -s screen_toggled:I >/dev/null 2>&1 &
+    else
+      logcat -b events -T "$now_ts" -m 1 -v raw -s screen_toggled:I >/dev/null 2>&1 &
+    fi
+    WAIT_CHILD_PID="$!"
+    wait "$WAIT_CHILD_PID" 2>/dev/null
+    WAIT_CHILD_PID=""
+  else
+    # Fallback low-frequency sleep if logcat unavailable
+    sleep "${timeout_sec:-15}" &
+    WAIT_CHILD_PID="$!"
+    wait "$WAIT_CHILD_PID" 2>/dev/null
+    WAIT_CHILD_PID=""
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -350,11 +468,9 @@ build_exempt_uids() {
     done
   fi
 
-  # Protect any UID actively playing audio
   audio_uids=$(dumpsys audio 2>/dev/null | sed -n 's/.*u\/\([0-9][0-9]*\).*/\1/p' | sort -u)
   [ -n "$audio_uids" ] && exempt_uids="$exempt_uids $audio_uids"
 
-  # Protect any UID holding an active HIGH_ACCURACY GPS navigation request
   gps_uids=$(dumpsys location 2>/dev/null | grep "HIGH_ACCURACY" | sed -n 's/.*WorkSource{\([0-9][0-9]*\).*/\1/p' | sort -u)
   [ -n "$gps_uids" ] && exempt_uids="$exempt_uids $gps_uids"
 
@@ -403,6 +519,10 @@ enable_multicast_filter() {
 
 freeze_non_whitelisted_apps() {
   [ -d /sys/fs/cgroup/apps ] || return 0
+  if is_active_download_running; then
+    return 0
+  fi
+
   exempt_uids=$(build_exempt_uids)
   frozen_count=0
 
@@ -475,7 +595,6 @@ enter_deep_doze_mode() {
 deadman_heal_screen_on() {
   load_safe_settings
 
-  # Capture screen-off session delta BEFORE clearing multicast chain
   finalize_session_report
 
   unfreeze_all_tracked
@@ -497,7 +616,7 @@ deadman_heal_screen_on() {
 }
 
 # ------------------------------------------------------------------------------
-# Main Daemon Loop
+# Main Event-Driven Loop (Zero-Polling in Deep Sleep)
 # ------------------------------------------------------------------------------
 main() {
   if [ -f "$PID_FILE" ]; then
@@ -509,7 +628,9 @@ main() {
   fi
   printf '%s\n' "$$" > "$PID_FILE" 2>/dev/null
 
-  log_msg "INFO" "VeloxDoze v1.1.0 daemon started (PID=$$, MODDIR=$MODDIR)."
+  detect_backlight_node
+  build_wakeup_cache
+  log_msg "INFO" "VeloxDoze v1.2.0 event-driven daemon started (PID=$$, backlight=${BACKLIGHT_NODE:-dumpsys})."
 
   take_snapshot
   apply_vm_and_zram_tuning
@@ -532,7 +653,8 @@ main() {
         STATE_CURRENT="ON"
         deadman_heal_screen_on
       fi
-      sleep "$POLL_SCREEN_ON"
+      # Block cleanly on screen_toggled event (with 60s safety heartbeat)
+      wait_for_screen_event 60
     else
       now=$(date +%s 2>/dev/null)
       if [ "$STATE_CURRENT" != "OFF" ]; then
@@ -547,10 +669,14 @@ main() {
         elapsed=$((now - SCREEN_OFF_SINCE))
         if [ "$elapsed" -ge "$SCREEN_OFF_DELAY" ]; then
           enter_deep_doze_mode
+        else
+          rem=$((SCREEN_OFF_DELAY - elapsed))
+          [ "$rem" -lt 1 ] && rem=1
+          wait_for_screen_event "$rem"
         fi
-        sleep "$POLL_SCREEN_OFF"
       else
-        sleep "$POLL_DOZE_DEEP"
+        # Deep sleep: block indefinitely until screen_toggled event (0 polling, 0 wakeups!)
+        wait_for_screen_event 0
       fi
     fi
   done
