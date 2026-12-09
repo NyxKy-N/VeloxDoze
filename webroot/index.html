@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>VeloxDoze</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div>
+        <div class="brand-row">
+          <h1 class="brand-title">VeloxDoze</h1>
+          <span class="version-pill">v1.0.0</span>
+        </div>
+        <p class="brand-sub">Qualcomm WALT · 零妥协流畅省电引擎</p>
+      </div>
+      <button id="btnRefresh" class="icon-btn" aria-label="刷新" title="刷新状态">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+          <polyline points="21 3 21 9 15 9" />
+        </svg>
+      </button>
+    </header>
+
+    <!-- Main View Container -->
+    <main class="content">
+      <!-- TAB 1: DASHBOARD -->
+      <section id="tab-dashboard" class="tab-panel active">
+        <div class="card hero-card">
+          <div class="hero-top">
+            <div class="status-badge" id="statusBadge">
+              <span class="status-dot"></span>
+              <span id="statusText">检测中...</span>
+            </div>
+            <span class="meta-chip" id="guardChip">救砖计数 0/2</span>
+          </div>
+          <div class="hero-meta">
+            <span id="daemonPidText">PID: --</span>
+            <span>·</span>
+            <span id="snapshotText">快照: --</span>
+            <span>·</span>
+            <span id="govText">调速器: walt</span>
+          </div>
+          <div class="hero-actions">
+            <button id="btnToggleDaemon" class="btn btn-primary">启动引擎</button>
+            <button id="btnQuickRollback" class="btn btn-danger-ghost">一键回滚</button>
+          </div>
+        </div>
+
+        <h2 class="section-label">核心实时指标</h2>
+        <div class="metrics-grid">
+          <div class="card metric-card">
+            <div class="metric-label">前台 top-app (只读锁死)</div>
+            <div class="metric-value accent-green" id="mTopApp">--</div>
+            <div class="metric-sub">绝不降频 · 与 Scene 零冲突</div>
+          </div>
+          <div class="card metric-card">
+            <div class="metric-label">后台 uclamp.max</div>
+            <div class="metric-value" id="mBgUclamp">--</div>
+            <div class="metric-sub" id="mBgCpus">核绑定: 0-3</div>
+          </div>
+          <div class="card metric-card">
+            <div class="metric-label">VM 回收策略</div>
+            <div class="metric-value" id="mVmSwap">--</div>
+            <div class="metric-sub" id="mVmDetail">wm: -- · vfs: --</div>
+          </div>
+          <div class="card metric-card">
+            <div class="metric-label">Doze / 组播 / 冻结</div>
+            <div class="metric-value" id="mDoze">--</div>
+            <div class="metric-sub" id="mMcastFreeze">组播: -- · 冻结: 0</div>
+          </div>
+        </div>
+
+        <div class="card zram-card">
+          <div class="row-between">
+            <span class="metric-label">ZRAM 实时占用 (只读保护)</span>
+            <span class="mono-val" id="mZramText">-- / -- MB</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="mZramBar" style="width: 0%"></div>
+          </div>
+          <div class="metric-sub">已用超 100MB 自动锁定禁止重置，防止系统崩溃</div>
+        </div>
+
+        <h2 class="section-label">高频唤醒源与 kswapd0 监测</h2>
+        <div class="card wake-card">
+          <div class="wake-row"><span>kswapd0 累计 CPU Ticks</span><span class="mono-val" id="wKswapd">--</span></div>
+          <div class="wake-row"><span>IPA_WS (基带唤醒)</span><span class="mono-val" id="wIpa">--</span></div>
+          <div class="wake-row"><span>qcom_rx_wakelock (Wi-Fi/Rx)</span><span class="mono-val" id="wQcomRx">--</span></div>
+          <div class="wake-row"><span>alarmtimer.2.auto (定时唤醒)</span><span class="mono-val" id="wAlarm">--</span></div>
+          <div class="wake-row"><span>reclaim_wakeup_source</span><span class="mono-val" id="wReclaim">--</span></div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SAFE TUNING -->
+      <section id="tab-tuning" class="tab-panel">
+        <div class="safety-banner">
+          <span class="shield-icon">🛡️</span>
+          <div>
+            <strong>防变砖双层钳位保护已激活</strong>
+            <p>所有滑块均限制在实机验证的安全区间内，后端写入前还会二次校验；大核频率与 top-app 永久只读。</p>
+          </div>
+        </div>
+
+        <div class="preset-row">
+          <button class="preset-chip" data-preset="balanced">均衡默认</button>
+          <button class="preset-chip" data-preset="battery">极致省电</button>
+          <button class="preset-chip" data-preset="conservative">保守兼容</button>
+        </div>
+
+        <h2 class="section-label">内存回收 (抑制 kswapd0)</h2>
+        <div class="card form-card">
+          <div class="slider-item">
+            <div class="row-between">
+              <label for="cfg_SWAPPINESS">vm.swappiness</label>
+              <span class="val-pill"><span id="val_SWAPPINESS">60</span> <small>[20-90]</small></span>
+            </div>
+            <input type="range" id="cfg_SWAPPINESS" min="20" max="90" step="5" value="60" />
+            <div class="hint">越低越倾向保留物理内存、减少 ZRAM 交换；默认 60。</div>
+          </div>
+
+          <div class="slider-item">
+            <div class="row-between">
+              <label for="cfg_WATERMARK_SCALE_FACTOR">watermark_scale_factor</label>
+              <span class="val-pill"><span id="val_WATERMARK_SCALE_FACTOR">20</span> <small>[10-50]</small></span>
+            </div>
+            <input type="range" id="cfg_WATERMARK_SCALE_FACTOR" min="10" max="50" step="1" value="20" />
+            <div class="hint">降低可减少 kswapd0 提前唤醒空转；默认 20。</div>
+          </div>
+
+          <div class="slider-item">
+            <div class="row-between">
+              <label for="cfg_VFS_CACHE_PRESSURE">vfs_cache_pressure</label>
+              <span class="val-pill"><span id="val_VFS_CACHE_PRESSURE">80</span> <small>[50-120]</small></span>
+            </div>
+            <input type="range" id="cfg_VFS_CACHE_PRESSURE" min="50" max="120" step="5" value="80" />
+            <div class="hint">适当低于 100 可保留更多目录缓存，提升桌面与应用切换跟手度。</div>
+          </div>
+        </div>
+
+        <h2 class="section-label">后台进程组上限 (绝不影响前台)</h2>
+        <div class="card form-card">
+          <div class="slider-item">
+            <div class="row-between">
+              <label for="cfg_BG_UCLAMP_ON">亮屏 background uclamp.max</label>
+              <span class="val-pill"><span id="val_BG_UCLAMP_ON">35</span>% <small>[20-60]</small></span>
+            </div>
+            <input type="range" id="cfg_BG_UCLAMP_ON" min="20" max="60" step="5" value="35" />
+          </div>
+
+          <div class="slider-item">
+            <div class="row-between">
+              <label for="cfg_SBG_UCLAMP_ON">亮屏 system-background uclamp.max</label>
+              <span class="val-pill"><span id="val_SBG_UCLAMP_ON">45</span>% <small>[25-70]</small></span>
+            </div>
+            <input type="range" id="cfg_SBG_UCLAMP_ON" min="25" max="70" step="5" value="45" />
+          </div>
+
+          <div class="slider-item">
+            <div class="row-between">
+              <label for="cfg_BG_UCLAMP_OFF">息屏 background uclamp.max</label>
+              <span class="val-pill"><span id="val_BG_UCLAMP_OFF">20</span>% <small>[10-40]</small></span>
+            </div>
+            <input type="range" id="cfg_BG_UCLAMP_OFF" min="10" max="40" step="5" value="20" />
+          </div>
+
+          <div class="slider-item">
+            <div class="row-between">
+              <label for="cfg_SBG_UCLAMP_OFF">息屏 system-background uclamp.max</label>
+              <span class="val-pill"><span id="val_SBG_UCLAMP_OFF">30</span>% <small>[15-50]</small></span>
+            </div>
+            <input type="range" id="cfg_SBG_UCLAMP_OFF" min="15" max="50" step="5" value="30" />
+          </div>
+        </div>
+
+        <h2 class="section-label">息屏状态机与省电开关</h2>
+        <div class="card form-card">
+          <div class="slider-item">
+            <div class="row-between">
+              <label for="cfg_SCREEN_OFF_DELAY">息屏防误触延迟</label>
+              <span class="val-pill"><span id="val_SCREEN_OFF_DELAY">20</span>s <small>[10-120]</small></span>
+            </div>
+            <input type="range" id="cfg_SCREEN_OFF_DELAY" min="10" max="120" step="5" value="20" />
+            <div class="hint">锁屏后等待该秒数才执行冻结与深度 Doze，防止短时亮灭屏误触发。</div>
+          </div>
+
+          <div class="switch-row">
+            <div>
+              <div class="switch-title">Cgroup v2 后台冻结</div>
+              <div class="hint">息屏冻结非白名单用户应用，亮屏零延迟解冻</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="cfg_ENABLE_FREEZER" checked /><span class="track"></span></label>
+          </div>
+
+          <div class="switch-row">
+            <div>
+              <div class="switch-title">Wi-Fi 局域网组播唤醒过滤</div>
+              <div class="hint">息屏丢弃 mDNS/SSDP/NetBIOS/IGMP 噪声，不影响单播推送</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="cfg_ENABLE_MCAST_FILTER" checked /><span class="track"></span></label>
+          </div>
+
+          <div class="switch-row">
+            <div>
+              <div class="switch-title">加速深度 Doze 休眠</div>
+              <div class="hint">未充电息屏时加快进入 Deep Idle 状态</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="cfg_ENABLE_DEEP_DOZE" checked /><span class="track"></span></label>
+          </div>
+
+          <div class="switch-row">
+            <div>
+              <div class="switch-title">息屏 Wi-Fi 省电模式</div>
+              <div class="hint">息屏开启 wlan0 power_save 并暂停后台常驻扫描</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="cfg_ENABLE_WIFI_PS" checked /><span class="track"></span></label>
+          </div>
+        </div>
+
+        <div class="action-bar">
+          <button id="btnSaveConfig" class="btn btn-primary">保存并热生效</button>
+          <button id="btnResetDefaults" class="btn btn-secondary">恢复默认</button>
+        </div>
+      </section>
+
+      <!-- TAB 3: WHITELIST -->
+      <section id="tab-whitelist" class="tab-panel">
+        <div class="card form-card">
+          <div class="row-between">
+            <div>
+              <strong>添加白名单应用</strong>
+              <div class="hint">列入白名单的应用息屏时绝不被冻结</div>
+            </div>
+            <button id="btnLoadApps" class="btn btn-small btn-secondary">扫描已装应用</button>
+          </div>
+          <div class="input-row">
+            <input type="text" id="wlInput" placeholder="输入包名，如 com.tencent.mm" autocomplete="off" />
+            <button id="btnAddWl" class="btn btn-primary btn-small">添加</button>
+          </div>
+          <div id="appPickerWrap" class="app-picker hidden">
+            <input type="text" id="appSearch" placeholder="搜索已安装的第三方应用包名..." autocomplete="off" />
+            <div id="appPickerList" class="picker-list"></div>
+          </div>
+        </div>
+
+        <h2 class="section-label">当前用户白名单 (<span id="wlCount">0</span>)</h2>
+        <div id="wlList" class="card list-card"></div>
+
+        <div class="card note-card">
+          <strong>硬编码系统核心保护（不可移除）</strong>
+          <p>system_server、surfaceflinger、SystemUI、电话/短信/IMS、默认桌面、蓝牙/NFC、正在播放音频的进程、adbd、KernelSU Next 与 Scene 均受底层永久保护。</p>
+        </div>
+      </section>
+
+      <!-- TAB 4: SAFETY & LOGS -->
+      <section id="tab-safety" class="tab-panel">
+        <div class="card form-card">
+          <strong>五重自动救砖与回滚状态</strong>
+          <ul class="safety-list">
+            <li><span class="ok-dot"></span>Bootloop Guard：开机计数 ≥ 2 自动禁用模块并回滚</li>
+            <li><span class="ok-dot"></span>紧急熔断：支持 Safe Mode 与开机长按音量下键强制停用</li>
+            <li><span class="ok-dot"></span>基线快照：修改前已备份原始内核/Settings/Wi-Fi 状态</li>
+            <li><span class="ok-dot"></span>亮屏自愈：Deadman Switch 每次亮屏强制解冻与清规则</li>
+            <li><span class="ok-dot"></span>防自杀保护：无 set -e 容错写入 + 512KB 日志自动轮转</li>
+          </ul>
+          <div class="hero-actions" style="margin-top: 12px;">
+            <button id="btnFullRollback" class="btn btn-danger-ghost">停止并完整回滚</button>
+            <button id="btnClearDisable" class="btn btn-secondary">清除禁用标记</button>
+          </div>
+        </div>
+
+        <h2 class="section-label">运行日志 (velox_doze.log)</h2>
+        <pre id="logViewer" class="card log-box">加载中...</pre>
+
+        <div id="crashLogSection" class="hidden">
+          <h2 class="section-label">救砖熔断记录 (bootloop_guard.log)</h2>
+          <pre id="crashLogViewer" class="card log-box crash-box"></pre>
+        </div>
+      </section>
+    </main>
+
+    <!-- Floating Liquid-Glass Bottom Navigation -->
+    <nav class="glass-nav" role="tablist">
+      <button class="nav-item active" data-tab="dashboard">仪表盘</button>
+      <button class="nav-item" data-tab="tuning">安全调参</button>
+      <button class="nav-item" data-tab="whitelist">白名单</button>
+      <button class="nav-item" data-tab="safety">救砖日志</button>
+    </nav>
+
+    <!-- Toast -->
+    <div id="toast" class="toast"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

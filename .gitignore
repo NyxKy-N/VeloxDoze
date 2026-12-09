@@ -1,0 +1,21 @@
+# Build artifacts & release packages
+dist/
+build/
+*.zip
+*.tar.gz
+
+# Runtime state, snapshots & logs
+state/
+logs/
+*.log
+*.log.old
+*.pid
+*.bak
+boot_count
+disable
+
+# Test outputs & temp files
+test_results/
+tmp/
+.DS_Store
+Thumbs.db
